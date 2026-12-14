@@ -21,14 +21,7 @@ BANNER = r"""
 DEFAULT_CONFIG = {
     "min_usd_threshold": 50000,
     "poll_interval_seconds": 30,
-    "countries": {
-        "Nigeria": {
-            "wallets": []
-        },
-        "United States": {
-            "wallets": []
-        }
-    }
+    "countries": {}
 }
 
 
@@ -58,6 +51,12 @@ def get_btc_usd_price():
     return float(resp.json().get("USD", 0))
 
 
+def validate_btc_address(address):
+    resp = requests.get(f"https://mempool.space/api/v1/validate-address/{address}", timeout=10)
+    resp.raise_for_status()
+    return bool(resp.json().get("isvalid", False))
+
+
 def fetch_btc_address_summary(address):
     resp = requests.get(f"https://mempool.space/api/address/{address}", timeout=15)
     resp.raise_for_status()
@@ -81,23 +80,53 @@ def fetch_btc_address_txs(address):
     return resp.json()
 
 
-def run_cycle(country_name, min_usd, config, state):
-    countries = config.get("countries", {})
+def ensure_country_wallets(country_name, config):
+    countries = config.setdefault("countries", {})
     matched_key = next((k for k in countries if k.lower() == country_name.lower()), None)
 
-    if not matched_key:
-        log_live(f"[BULLSEYE ERROR] Country '{country_name}' not found in {CONFIG_FILE}.")
-        log_live(f"[INFO] Available countries: {list(countries.keys())}")
-        return
+    if matched_key and countries[matched_key].get("wallets"):
+        return matched_key
 
-    wallets = countries[matched_key].get("wallets", [])
-    log_live(f"=== BULLSEYE LIVE SCAN | Country: {matched_key} | Large TX Threshold: ${min_usd:,.2f} ===")
+    target_key = matched_key or country_name
+    log_live(f"[SETUP] No wallet addresses saved yet under '{target_key}'. Add at least one address to monitor.")
+
+    while True:
+        address = input(f"Enter BTC wallet address to monitor for {target_key} (or press Enter to cancel): ").strip()
+        if not address:
+            return None
+
+        label = input("Wallet label / alias [default Target Wallet]: ").strip() or "Target Wallet"
+        log_live("[CHECK] Validating BTC address format live...")
+        try:
+            if not validate_btc_address(address):
+                log_live(f"[BULLSEYE ERROR] '{address}' is not a valid BTC address. Try again.")
+                continue
+        except Exception as e:
+            log_live(f"[WARN] Could not validate online ({e}); saving anyway.")
+
+        entry = countries.setdefault(target_key, {"wallets": []})
+        wallets = entry.setdefault("wallets", [])
+        if not any(w.get("address") == address for w in wallets):
+            wallets.append({"label": label, "chain": "BTC", "address": address})
+            save_json(CONFIG_FILE, config)
+            log_live(f"[CONFIG] Saved '{label}' ({address}) under '{target_key}'.")
+
+        more = input("Add another wallet address to this country? (y/n) [default n]: ").strip().lower()
+        if more != "y":
+            break
+
+    return target_key
+
+
+def run_tx_cycle(country_key, min_usd, config, state):
+    wallets = config.get("countries", {}).get(country_key, {}).get("wallets", [])
+    log_live(f"=== BULLSEYE LARGE TX MONITOR | Country: {country_key} | Threshold: ${min_usd:,.2f} ===")
 
     if not wallets:
-        log_live(f"[INFO] No wallets listed under '{matched_key}' in {CONFIG_FILE} yet.")
+        log_live(f"[INFO] No wallets configured under '{country_key}'.")
         return
 
-    log_live("[STEP 1/3] Fetching live BTC/USD market price...")
+    log_live("[STEP 1/2] Fetching live BTC/USD market price...")
     try:
         btc_usd = get_btc_usd_price()
         log_live(f"[PRICE] BTC/USD = ${btc_usd:,.2f}")
@@ -106,7 +135,6 @@ def run_cycle(country_name, min_usd, config, state):
         return
 
     seen_txs = set(state.get("seen_txs", []))
-    wallet_balances = state.setdefault("wallet_balances", {})
 
     for idx, item in enumerate(wallets, start=1):
         label = item.get("label", "Unlabeled")
@@ -116,39 +144,11 @@ def run_cycle(country_name, min_usd, config, state):
         if not address:
             continue
 
-        log_live(f"[STEP 2/3] ({idx}/{len(wallets)}) Checking wallet '{label}' ({chain}: {address})")
+        log_live(f"[STEP 2/2] ({idx}/{len(wallets)}) Scanning recent transactions for '{label}' ({chain}: {address})")
         if chain != "BTC":
-            log_live(f"[SKIP] Chain '{chain}' is not wired up yet; BTC live balance & TX checks active.")
+            log_live(f"[SKIP] Chain '{chain}' is not wired up yet; BTC live TX checks active.")
             continue
 
-        try:
-            bal = fetch_btc_address_summary(address)
-            total_usd = bal["total_btc"] * btc_usd
-            conf_usd = bal["confirmed_btc"] * btc_usd
-            unconf_usd = bal["unconfirmed_btc"] * btc_usd
-
-            log_live(
-                f"[BALANCE] {label} | Total: {bal['total_btc']:.6f} BTC (~${total_usd:,.2f}) "
-                f"| Confirmed: {bal['confirmed_btc']:.6f} BTC (~${conf_usd:,.2f}) "
-                f"| Pending: {bal['unconfirmed_btc']:.6f} BTC (~${unconf_usd:,.2f}) "
-                f"| Txs: {bal['tx_count']}"
-            )
-
-            prev_bal = wallet_balances.get(address)
-            if prev_bal is not None and abs(bal["total_btc"] - prev_bal) > 1e-8:
-                diff_btc = bal["total_btc"] - prev_bal
-                diff_usd = diff_btc * btc_usd
-                log_live(
-                    f"[BULLSEYE BALANCE CHANGE] {label} changed by {diff_btc:+.6f} BTC "
-                    f"(~${diff_usd:+,.2f})"
-                )
-            wallet_balances[address] = bal["total_btc"]
-
-        except Exception as e:
-            log_live(f"[BULLSEYE ERROR] Balance check failed for {address}: {e}")
-            continue
-
-        log_live(f"[STEP 3/3] Inspecting recent transactions for '{label}'...")
         try:
             txs = fetch_btc_address_txs(address)
         except Exception as e:
@@ -169,7 +169,7 @@ def run_cycle(country_name, min_usd, config, state):
             tag = "NEW" if is_new else "SEEN"
             if usd_value >= min_usd:
                 log_live(
-                    f"[BULLSEYE ALERT] [{tag}] Large {chain} TX in {matched_key} ({label})! "
+                    f"[BULLSEYE ALERT] [{tag}] Large {chain} TX in {country_key} ({label})! "
                     f"TXID: {txid} | Value: {btc_amount:.4f} BTC (~${usd_value:,.2f})"
                 )
             else:
@@ -182,35 +182,154 @@ def run_cycle(country_name, min_usd, config, state):
     log_live(f"[SAVED] Updated {STATE_FILE} and appended live output to {LOG_FILE}.")
 
 
+def option_monitor_large_transactions(config, state):
+    default_min = float(config.get("min_usd_threshold", 50000))
+    poll_sec = int(config.get("poll_interval_seconds", 30))
+
+    existing = list(config.get("countries", {}).keys())
+    if existing:
+        print(f"\nSaved countries: {', '.join(existing)}")
+
+    country = input("Enter country to monitor (e.g., Nigeria): ").strip()
+    if not country:
+        log_live("[BULLSEYE ERROR] Country name cannot be empty.")
+        return
+
+    country_key = ensure_country_wallets(country, config)
+    if not country_key:
+        log_live("[CANCELLED] No wallet address added for monitoring.")
+        return
+
+    add_more = input(f"Do you want to add another wallet address to {country_key} first? (y/n) [default n]: ").strip().lower()
+    if add_more == "y":
+        while True:
+            addr = input("Enter BTC wallet address (or press Enter when done): ").strip()
+            if not addr:
+                break
+            lbl = input("Wallet label / alias [default Target Wallet]: ").strip() or "Target Wallet"
+            try:
+                if not validate_btc_address(addr):
+                    log_live(f"[BULLSEYE ERROR] '{addr}' is not a valid BTC address. Not saved.")
+                    continue
+            except Exception as e:
+                log_live(f"[WARN] Could not validate online ({e}); saving anyway.")
+            wallets = config["countries"][country_key].setdefault("wallets", [])
+            if not any(w.get("address") == addr for w in wallets):
+                wallets.append({"label": lbl, "chain": "BTC", "address": addr})
+                save_json(CONFIG_FILE, config)
+                log_live(f"[CONFIG] Saved '{lbl}' ({addr}) under '{country_key}'.")
+
+    thresh_raw = input(f"Minimum USD transaction size [default {default_min}]: ").strip()
+    min_usd = float(thresh_raw) if thresh_raw else default_min
+
+    mode_raw = input("Run continuously in live mode? (y/n) [default y]: ").strip().lower()
+    live_loop = mode_raw != "n"
+
+    if live_loop:
+        log_live(f"[LIVE MODE] Continuous large-TX monitoring active every {poll_sec}s. Press Ctrl+C to stop.")
+        try:
+            while True:
+                run_tx_cycle(country_key, min_usd, config, state)
+                for remaining in range(poll_sec, 0, -1):
+                    print(f"\r[LIVE COUNTDOWN] Next BULLSEYE scan in {remaining}s...   ", end="", flush=True)
+                    time.sleep(1)
+                print("\r" + " " * 60 + "\r", end="", flush=True)
+        except KeyboardInterrupt:
+            print()
+            log_live("[STOPPED] Live BULLSEYE monitoring stopped by user.")
+    else:
+        run_tx_cycle(country_key, min_usd, config, state)
+
+
+def option_check_wallet_balance(state):
+    print("\n--- Check Wallet Balance (Live) ---")
+    address = input("Enter BTC wallet address to check: ").strip()
+    if not address:
+        log_live("[BULLSEYE ERROR] Wallet address cannot be empty.")
+        return
+
+    label = input("Label for this wallet [default Checked Wallet]: ").strip() or "Checked Wallet"
+    watch_live = input("Watch balance continuously in live mode? (y/n) [default n]: ").strip().lower() == "y"
+    poll_sec = 30
+
+    def check_once():
+        log_live(f"=== BULLSEYE WALLET BALANCE CHECK | {label} ({address}) ===")
+        log_live("[STEP 1/2] Fetching live BTC/USD market price...")
+        try:
+            btc_usd = get_btc_usd_price()
+            log_live(f"[PRICE] BTC/USD = ${btc_usd:,.2f}")
+        except Exception as e:
+            log_live(f"[BULLSEYE ERROR] Price fetch failed: {e}")
+            return
+
+        log_live("[STEP 2/2] Fetching live wallet balance from blockchain...")
+        try:
+            bal = fetch_btc_address_summary(address)
+            total_usd = bal["total_btc"] * btc_usd
+            conf_usd = bal["confirmed_btc"] * btc_usd
+            unconf_usd = bal["unconfirmed_btc"] * btc_usd
+
+            log_live(
+                f"[BALANCE] {label} | Total: {bal['total_btc']:.8f} BTC (~${total_usd:,.2f}) "
+                f"| Confirmed: {bal['confirmed_btc']:.8f} BTC (~${conf_usd:,.2f}) "
+                f"| Pending: {bal['unconfirmed_btc']:.8f} BTC (~${unconf_usd:,.2f}) "
+                f"| Total Txs: {bal['tx_count']}"
+            )
+
+            wallet_balances = state.setdefault("wallet_balances", {})
+            prev_bal = wallet_balances.get(address)
+            if prev_bal is not None and abs(bal["total_btc"] - prev_bal) > 1e-8:
+                diff_btc = bal["total_btc"] - prev_bal
+                diff_usd = diff_btc * btc_usd
+                log_live(
+                    f"[BULLSEYE BALANCE CHANGE] {label} changed by {diff_btc:+.8f} BTC "
+                    f"(~${diff_usd:+,.2f})"
+                )
+            wallet_balances[address] = bal["total_btc"]
+            save_json(STATE_FILE, state)
+        except Exception as e:
+            log_live(f"[BULLSEYE ERROR] Balance check failed for {address}: {e}")
+
+    if watch_live:
+        log_live(f"[LIVE MODE] Continuous balance watch active every {poll_sec}s. Press Ctrl+C to stop.")
+        try:
+            while True:
+                check_once()
+                for remaining in range(poll_sec, 0, -1):
+                    print(f"\r[LIVE COUNTDOWN] Next balance refresh in {remaining}s...   ", end="", flush=True)
+                    time.sleep(1)
+                print("\r" + " " * 60 + "\r", end="", flush=True)
+        except KeyboardInterrupt:
+            print()
+            log_live("[STOPPED] Live balance watch stopped by user.")
+    else:
+        check_once()
+
+
 def main():
     print(BANNER, flush=True)
     if not os.path.exists(CONFIG_FILE):
         save_json(CONFIG_FILE, DEFAULT_CONFIG)
-        log_live(f"[INIT] Created starter {CONFIG_FILE}.")
+        log_live(f"[INIT] Created clean {CONFIG_FILE}.")
 
     config = load_json(CONFIG_FILE, DEFAULT_CONFIG)
-    default_min = float(config.get("min_usd_threshold", 50000))
-    poll_sec = int(config.get("poll_interval_seconds", 30))
     state = load_json(STATE_FILE, {"seen_txs": [], "wallet_balances": {}})
 
-    live_loop = "--live" in sys.argv
-    country = input("Enter country to monitor (e.g., Nigeria): ").strip()
-    thresh_raw = input(f"Minimum USD transaction size [default {default_min}]: ").strip()
-    min_usd = float(thresh_raw) if thresh_raw else default_min
+    while True:
+        print("\n=== BULLSEYE CRYPTO ===")
+        print("1. Monitor Large Transactions (by Country)")
+        print("2. Check Wallet Balance")
+        choice = input("Select an option (1 or 2, or q to quit): ").strip().lower()
 
-    if live_loop:
-        log_live(f"[LIVE MODE] Continuous monitoring active every {poll_sec}s. Press Ctrl+C to stop.")
-        try:
-            while True:
-                run_cycle(country, min_usd, config, state)
-                for remaining in range(poll_sec, 0, -1):
-                    print(f"\r[LIVE COUNTDOWN] Next BULLSEYE check in {remaining}s...   ", end="", flush=True)
-                    time.sleep(1)
-                print("\r" + " " * 60 + "\r", end="", flush=True)
-        except KeyboardInterrupt:
-            log_live("[STOPPED] Live BULLSEYE monitoring stopped by user.")
-    else:
-        run_cycle(country, min_usd, config, state)
+        if choice == "1":
+            option_monitor_large_transactions(config, state)
+        elif choice == "2":
+            option_check_wallet_balance(state)
+        elif choice in ("q", "quit", "exit"):
+            print("Exiting BULLSEYE.")
+            break
+        else:
+            print("[!] Invalid choice. Enter 1 or 2.")
 
 
 if __name__ == "__main__":
